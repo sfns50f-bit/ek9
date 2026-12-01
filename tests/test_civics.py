@@ -1356,3 +1356,33 @@ def test_sources_export_import_undo_and_warning(settings, sessions, sandbox, web
     client.post("/review/sources/undo", data={"subject": "civics"})
     with sessions() as s:
         assert runtime.subject_data(s, "civics") == {}
+
+
+def test_short_judgment_labels_are_read():
+    """2026-12-01 の #2046：Haiku が「資料と食い違う」を「食い違う」「食い違い」と縮めて書き、判定を読めなかった。"""
+    from quizapp.subjects import choicejudge
+
+    text = "1: 食い違う — 引用: \"x\" — 理由\n2: 食い違い — 理由\n3: 裏付けあり — 引用: \"y\"\n4: 資料に書かれていない — 理由"
+    got = choicejudge.parse_judgments(text, prompts.CHOICE_LABELS, 4)
+    assert [got[i][0] for i in range(4)] == ["食い違う", "食い違い", "裏付けあり", "資料に書かれていない"]
+    assert prompts.CHOICE_LABELS["食い違う"] == "contradicts"
+
+
+def test_passage_with_a_dropped_line_is_fetched_again(settings, sessions, sandbox, web, monkeypatch):
+    """2026-12-01 の #2053：drop を足す前に取った本文（落とすはずの文を含む）を使い回さず、取り直して drop を効かせる。"""
+    from quizapp.subjects.civics import catalog
+
+    web.wiki_text["社会保障"] = (WIKI_LEAD.format(t="社会保障") + "\n非常任理事国は再任出来ず、必ず退任する。\n"
+                                 "== 歴史 ==\nこの考え方は、長い歴史の中で少しずつ広まってきた。")
+    monkeypatch.setitem(catalog.SOURCES, "cv-welfare", [Source("wiki", "社会保障")])
+    monkeypatch.setattr(catalog, "AUTO_LAWS", [])
+    run_job(settings, sessions, sandbox, CivicsOracle(), scope="tmpl:cv-welfare", count=1)
+    with sessions() as s:
+        first = s.execute(select(Passage)).scalars().one()
+    assert "再任出来ず" in first.body
+    monkeypatch.setitem(catalog.SOURCES, "cv-welfare", [Source("wiki", "社会保障", drop=("再任出来ず",))])
+    jid = run_job(settings, sessions, sandbox, CivicsOracle(), scope="tmpl:cv-welfare", count=1)
+    assert job(sessions, jid).status == "done"
+    with sessions() as s:
+        rows = list(s.execute(select(Passage).order_by(Passage.id)).scalars())
+    assert len(rows) == 2 and rows[1].topic == first.topic and "再任出来ず" not in rows[1].body

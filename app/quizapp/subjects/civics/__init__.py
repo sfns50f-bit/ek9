@@ -113,9 +113,17 @@ def _fact_model(verify_model: str, choice: str) -> str:
     return choice
 
 
-def _stale(p: dict[str, Any]) -> bool:
-    """鮮度の調査で資料が変わったと分かった本文（設問を足さない。同じ資料の新しい版を取ってきてよい）。"""
-    return (p.get("source_info") or {}).get("check") == "changed"
+def _stale(p: dict[str, Any], template: str = "", data: dict[str, Any] | None = None) -> bool:
+    """設問を足さず、同じ資料を取り直してよい本文：鮮度の調査で資料が変わったと分かった本文と、資料の一覧の drop
+    （入れない言葉）を含む本文（drop を足す前に取った本文。2026-12-01 の #2053：「再任出来ず」を落とす前に取った
+    安保理の本文が使い回され、その文から誤答が作られた）。"""
+    if (p.get("source_info") or {}).get("check") == "changed":
+        return True
+    if template:
+        src = next((s for s in registry.listed(template, data) if s.id == p.get("topic")), None)
+        if src is not None and src.drop and any(w in (p.get("body") or "") for w in src.drop):
+            return True
+    return False
 
 
 @functools.cache
@@ -301,7 +309,7 @@ class CivicsSubject(Subject):
         reusable = [p for p in stored if p.get("status") == "ok" and p.get("topic")
                     and len(p["questions"]) < questions_for(p["body"])
                     and (p.get("source_info") or {}).get("check") not in ("changed", "missing")
-                    and not _old_extract(p, template, ctx.data)
+                    and not _old_extract(p, template, ctx.data) and not _stale(p, template, ctx.data)
                     and p.get("rejected_by", {}).get(ctx.gen_model, 0) < 2 * questions_for(p["body"])]
         law_first = ctx.options.get("law_first", "on") != "off"
         if law_first:  # 条文の資料に設問を足すのを先にする（sorted は安定なので、同じ種類の中の順は変えない）
@@ -384,7 +392,7 @@ class CivicsSubject(Subject):
         from .sources import AutoExhausted, SourceMissing, SourceUnavailable, fetch, fetch_auto
 
         # 使った資料（落ちた本文と、鮮度の調査で変わったと分かった本文の資料は、また取ってきてよい。新しい版で作る）
-        used = {p.get("topic") for p in stored if p.get("status") != "rejected" and not _stale(p)}
+        used = {p.get("topic") for p in stored if p.get("status") != "rejected" and not _stale(p, template, ctx.data)}
         left = [s for s in registry.listed(template, ctx.data) if s.id not in used]
         # 一覧を使い切った後（と、条文を先にするとき）の条文の自動選び：範囲ごとに、まだ使っていない条の並び
         taken = registry.used_articles({str(t) for t in used if t})
