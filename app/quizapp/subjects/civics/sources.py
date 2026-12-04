@@ -598,7 +598,10 @@ def check(f: Fetcher, info: dict[str, Any], body: str) -> dict[str, Any]:
                 now = flat(re.sub(r"[【】・]", "", page["text"]))
                 body = re.sub(r"[【】・]", "", body)
             else:
-                now = flat(page["text"])
+                # 本文の「【節の名前】」の行は、抜き出し（wiki_excerpt）で節の見出し「== 名前 ==」から作ったもの。
+                # 今の記事も同じ形にして照らす（2026-12 の資料の確かめ：版が変わった記事の 9 割が、この行だけで
+                # 「変わった」になっていた）
+                now = flat(re.sub(r"^\s*(=+)\s*(.+?)\s*\1\s*$", r"【\2】", page["text"], flags=re.M))
             # 抜き出しの最後に足した「（以下略）」は記事にないので外して照らす
             kept = all(flat(p) in now for p in body.replace("（以下略）", "").split("\n") if flat(p))
             return {"check": "same" if kept else "changed", "current_revision": rev,

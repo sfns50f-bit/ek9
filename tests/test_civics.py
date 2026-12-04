@@ -611,6 +611,29 @@ def test_http_errors_are_sorted_for_fetch_and_freshness():
         fetch(Fetcher(fake, min_interval=0), Source("law", KENPO, ("25",)))
 
 
+def test_wiki_check_matches_section_label_lines():
+    """抜き出しで付けた「【節の名前】」の行だけで「変わった」にしない（2026-12 の資料の確かめ）。"""
+    import json as _json
+
+    from quizapp.subjects.civics.sources import check as source_check, fetch_wiki
+
+    def page(revid: int, extra: str) -> str:
+        pad = "制度の説明の文である。" * 12
+        html = ('<div class="mw-parser-output"><p>導入の文である。</p>'
+                f'<div class="mw-heading mw-heading2"><h2>概説</h2></div><p>概説の文である。{pad}</p>'
+                f'<div class="mw-heading mw-heading2"><h2>歴史</h2></div><p>歴史の文である。{pad}{extra}</p></div>')
+        return _json.dumps({"parse": {"title": "記事", "revid": revid, "text": html}}, ensure_ascii=False)
+
+    old = fetch_wiki(Fetcher(lambda url: (200, page(1, "")), min_interval=0), Source("wiki", "記事", ()))
+    assert "【概説】" in old.body
+    info = dict(old.info)
+    res = source_check(Fetcher(lambda url: (200, page(2, "")), min_interval=0), info, old.body)
+    assert res["check"] == "same"  # 版だけが変わった（使った部分は同じ）
+    edited = page(2, "").replace("概説の文である。", "概説の文を書き換えた。")
+    res = source_check(Fetcher(lambda url: (200, edited), min_interval=0), info, old.body)
+    assert res["check"] == "changed"  # 本当に書き換えられたら「変わった」
+
+
 def test_unknown_check_keeps_previous_result(settings, sessions, sandbox, web):
     run_job(settings, sessions, sandbox, CivicsOracle(), scope="tmpl:cv-welfare", count=1)
     with sessions.begin() as s:
