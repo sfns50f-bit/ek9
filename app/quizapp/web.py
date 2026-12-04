@@ -908,8 +908,10 @@ def create_app(settings: Settings | None = None, sessions: sessionmaker[Session]
             data = runtime.subject_data(s, sub.id)
             for unit in sub.units():
                 for su in unit.subunits:
-                    topics = set(s.execute(select(Passage.topic).where(Passage.template == su.id,
-                                                                       Passage.status != "rejected")).scalars())
+                    # 作成と同じ数え方：鮮度の調査で変わった本文の資料は、取り直せるので使っていないものに数える
+                    topics = {p.topic for p in s.execute(select(Passage).where(Passage.template == su.id,
+                                                                               Passage.status != "rejected")).scalars()
+                              if (p.source_info or {}).get("check") != "changed"}
                     n = sub.remaining(su.id, "", set(), topics, data=data)
                     if n is not None and n < sub.remaining_warn:
                         out.append({"subject": sub.name, "subject_id": sub.id, "label": su.label, "remaining": n})
@@ -923,7 +925,7 @@ def create_app(settings: Settings | None = None, sessions: sessionmaker[Session]
         return n
 
     @app.get("/review/sources.json")
-    def review_sources_json(request: Request, subject: str = "civics") -> Response:
+    def review_sources_json(request: Request, subject: str = "") -> Response:
         if not review_ok(request):
             return redirect("/review/login")
         sub = subject_or_404(subject)
@@ -935,7 +937,7 @@ def create_app(settings: Settings | None = None, sessions: sessionmaker[Session]
                         headers={"Content-Disposition": f'attachment; filename="sources_{subject}.json"'})
 
     @app.get("/review/sources.md")
-    def review_sources_md(request: Request, subject: str = "civics", download: int = 0) -> Response:
+    def review_sources_md(request: Request, subject: str = "", download: int = 0) -> Response:
         if not review_ok(request):
             return redirect("/review/login")
         sub = subject_or_404(subject)
@@ -952,7 +954,7 @@ def create_app(settings: Settings | None = None, sessions: sessionmaker[Session]
         if not review_ok(request):
             return redirect("/review/login")
         form = await request.form()
-        sub = subject_or_404(str(form.get("subject", "civics")))
+        sub = subject_or_404(str(form.get("subject", "")))
         upload = form.get("file")
         text = str(form.get("text", "") or "")
         if upload is not None and hasattr(upload, "read"):
@@ -966,7 +968,7 @@ def create_app(settings: Settings | None = None, sessions: sessionmaker[Session]
         with sessions.begin() as s:
             try:
                 new, delete, notes = sub.apply_sources(runtime.subject_data(s, sub.id), payload)
-            except ValueError as exc:
+            except (ValueError, TypeError, AttributeError) as exc:  # 形の崩れた JSON（500 にしない。締めのレビュー 軽微-5）
                 return redirect(f"/review?msg=sources_error&detail={quote_url(str(exc)[:500])}#sources")
             runtime.save_subject_data(s, sub.id, new)
             deleted = []
@@ -986,7 +988,7 @@ def create_app(settings: Settings | None = None, sessions: sessionmaker[Session]
         if not review_ok(request):
             return redirect("/review/login")
         form = await request.form()
-        sub = subject_or_404(str(form.get("subject", "civics")))
+        sub = subject_or_404(str(form.get("subject", "")))
         with sessions.begin() as s:
             ok = runtime.restore_subject_data(s, sub.id)
         detail = "資料の一覧を 1 つ前の取り込みに戻しました（削除した問題は戻りません。必要なら「ストックに戻す」で）" if ok \

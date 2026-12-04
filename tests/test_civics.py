@@ -623,6 +623,14 @@ def test_unknown_check_keeps_previous_result(settings, sessions, sandbox, web):
     with sessions() as s:
         info = s.execute(select(Passage)).scalar_one().source_info
     assert info["check"] == "changed" and info["checked_at"] == "2020-01-01T00:00:00" and "400" in info["last_error"]
+    # 「調べられない」だった本文は、試した時刻を残し、1 日たつまで調べ直さない（ほかの本文の調査を止めない。
+    # フェーズ3の締めのレビュー 軽微-10）
+    assert info["tried_at"]
+    w.last_source_check = -1e9
+    calls = []
+    get_subject("civics").fetcher = Fetcher(lambda url: (calls.append(url), (400, "bad"))[1], min_interval=0)
+    w.maybe_check_sources()
+    assert calls == []
 
 
 def test_changed_source_is_fetched_again_as_a_new_version(settings, sessions, sandbox, web, monkeypatch):
@@ -1263,19 +1271,30 @@ def test_registry_apply_checks_the_payload():
     payload = {"note": "月の確かめ", "add": [{"template": "cv-labor", "kind": "law", "key": "322AC0000000049", "parts": ["24"],
                                               "title": "労働基準法"},
                                              {"template": "cv-ethics", "kind": "wiki", "key": "実存主義"}],
-               "remove": ["wiki:政党交付金", "変なもの"],
+               "remove": ["wiki:政党交付金"],
                "auto": [{"template": "cv-labor", "law_id": "322AC0000000049", "title": "労働基準法", "from": 1, "to": 41}],
-               "delete_problems": [12, "34"]}
+               "delete_problems": [12, 34]}
     new, delete, notes = registry.apply({}, payload)
     assert [a["key"] for a in new["add"]] == ["322AC0000000049", "実存主義"] and new["remove"] == ["wiki:政党交付金"]
     assert new["auto"][0]["per"] == 2 and delete == [12, 34] and new["note"] == "月の確かめ" and notes
     # 書き出しの JSON（data の中に入っている形）もそのまま取り込める
     again, _d, _n = registry.apply({}, {"data": registry.current(new)})
     assert again["add"] == new["add"]
+    # auto のない JSON は前の範囲を引き継ぐ（黙って既定に戻さない）
+    kept, _d, notes = registry.apply(new, {"add": [], "remove": []})
+    assert kept["auto"] == new["auto"] and "今のまま" in notes[-1]
+    # 形の崩れた JSON は取り込まない（締めのレビュー 中-1：「"24"」が第 2・4 条に、文字列の remove が 0 件に、
+    # true・2.7 が問題の番号になっていた）
     for bad in ({"add": [{"template": "cv-xx", "kind": "law", "key": "1", "parts": ["1"]}]},
                 {"add": [{"template": "cv-labor", "kind": "law", "key": "322AC0000000049", "parts": ["第一条"]}]},
+                {"add": [{"template": "cv-labor", "kind": "law", "key": "322AC0000000049", "parts": "24"}]},
+                {"add": [{"template": "cv-ethics", "kind": "wiki", "key": "実存主義", "drop": "主義"}]},
+                {"add": [{"template": "cv-labor", "kind": "law", "key": 123, "parts": ["1"]}]},
+                {"add": "x"}, {"remove": "wiki:政党交付金"}, {"remove": ["変なもの"]},
                 {"auto": [{"template": "cv-labor", "law_id": "322AC0000000049", "from": 10, "to": 1}]},
-                {"delete_problems": ["abc"]}, []):
+                {"auto": [{"template": "cv-labor", "law_id": "322AC0000000049", "from": "1", "to": 41}]},
+                {"auto": [{"template": "cv-labor", "law_id": "322AC0000000049", "from": 1, "to": 41, "skip": 8}]},
+                {"delete_problems": ["abc"]}, {"delete_problems": [True, 2.7]}, {"delete_problems": "12"}, []):
         with pytest.raises(ValueError):
             registry.apply({}, bad)
 
@@ -1386,3 +1405,28 @@ def test_passage_with_a_dropped_line_is_fetched_again(settings, sessions, sandbo
     with sessions() as s:
         rows = list(s.execute(select(Passage).order_by(Passage.id)).scalars())
     assert len(rows) == 2 and rows[1].topic == first.topic and "再任出来ず" not in rows[1].body
+
+
+def test_auto_selection_skips_listed_articles_remembers_dead_ones_and_tries_every_range(
+        settings, sessions, sandbox, web, monkeypatch):
+    """締めのレビュー：一覧に書いた条（ほかの小単元のものも）は自動選びで取らない（軽微-4）。「削除」の条・ない条は
+    覚えて取り直さない。範囲が 4 つより多くても、すべて使い切りなら「使い切り」にする（中-3）。"""
+    from quizapp.subjects.civics import catalog, registry
+    from quizapp.subjects.civics.catalog import AutoLaw
+
+    assert "25" in registry.reserved_articles(None)[KENPO]  # 社会保障の一覧の 25 条
+    rule = AutoLaw("cv-rights", KENPO, "日本国憲法", 24, 27).as_dict()
+    # 24 条（憲法と人権の 23・24 条）・25・26 条（同 25・26 条）・27 条（雇用と労働の 27・28 条）はどれも一覧にある
+    assert registry.auto_candidates(rule, {}) == ["24", "25", "26", "27"]
+    assert registry.auto_candidates(rule, {}, registry.reserved_articles(None)) == []
+    # 範囲 6 つ、どれも残りは「削除」の条だけ → 1 回で使い切り。2 回目は取りに行かない
+    monkeypatch.setitem(catalog.SOURCES, "cv-welfare", [])
+    laws = [f"X{i:02d}AC0000000001" for i in range(6)]
+    monkeypatch.setattr(catalog, "AUTO_LAWS", [AutoLaw("cv-welfare", k, f"法令{i}", 1, 1) for i, k in enumerate(laws)])
+    for k in laws:
+        web.law_text[(k, "1")] = DELETED_XML.format(n="1", title="第一条")
+    jid = run_job(settings, sessions, sandbox, CivicsOracle(), scope="tmpl:cv-welfare", count=1)
+    assert [r.reject_code for r in problems(sessions, job_id=jid)] == ["exhausted"]
+    asked = len(web.urls)
+    run_job(settings, sessions, sandbox, CivicsOracle(), scope="tmpl:cv-welfare", count=1)
+    assert len(web.urls) == asked  # 覚えた条は取りに行かない

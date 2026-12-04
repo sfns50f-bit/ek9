@@ -273,17 +273,23 @@ class AutoExhausted(SourceMissing):
 AUTO_TARGET_CHARS = 500
 
 
-def fetch_auto(f: Fetcher, key: str, title: str, nums: list[str], per: int, *, max_tries: int = 8) -> tuple[Source, Fetched]:
+def fetch_auto(f: Fetcher, key: str, title: str, nums: list[str], per: int, *, max_tries: int = 8,
+               dead: set[str] | None = None) -> tuple[Source, Fetched]:
     """法令の条を nums の順に取り、「削除」の条と、ない条を飛ばして、per 条まで（本文が AUTO_TARGET_CHARS 字に
-    届いたらそこまで）を 1 つの資料にする。取った条で作った Source と本文を返す。1 つも取れなければ SourceMissing。"""
+    届いたらそこまで）を 1 つの資料にする。取った条で作った Source と本文を返す。1 つも取れなければ SourceMissing。
+    dead を渡すと、飛ばした条の番号をそこに足す（次から取りに行かない。締めのレビュー 中-3）。"""
     pieces, revs, parts = [], [], []
     length = 0
     for num in nums[:max_tries]:
         try:
             head, text, rev = _law_article(f, key, num, title)
         except (SourceMissing, SourceRefused):  # ない条（範囲の外・枝番だけの条）は飛ばす
+            if dead is not None:
+                dead.add(num)
             continue
         if _deleted(text):
+            if dead is not None:
+                dead.add(num)
             continue
         parts.append(num)
         revs.append(rev)

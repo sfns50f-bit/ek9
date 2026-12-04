@@ -264,6 +264,9 @@ class CivicsSubject(Subject):
         # 検証で受け取った「作り直した後の指摘」の扱い（見直しには検証のやり方が渡らないので、検証のときに覚えておく）
         self._review_mode: dict[Any, str] = {}
         self._memo_lock = threading.Lock()
+        # 条文の自動選びで「削除」の条・ない条と分かった条（法令 ID → 条の番号）。worker が動いている間は取りに
+        # 行かない（締めのレビュー 中-3。再起動で消えても、1 回取り直すだけ）
+        self._dead_articles: dict[str, set[str]] = {}
 
     @property
     def fetcher(self) -> Any:
@@ -395,9 +398,12 @@ class CivicsSubject(Subject):
         used = {p.get("topic") for p in stored if p.get("status") != "rejected" and not _stale(p, template, ctx.data)}
         left = [s for s in registry.listed(template, ctx.data) if s.id not in used]
         # 一覧を使い切った後（と、条文を先にするとき）の条文の自動選び：範囲ごとに、まだ使っていない条の並び
+        # （一覧に書いてある条と、この worker が前に「削除」・ない条と分かった条は外す）
         taken = registry.used_articles({str(t) for t in used if t})
+        reserved = registry.reserved_articles(ctx.data)
         autos = [(r, c) for r in registry.auto_laws(template, ctx.data)
-                 for c in [registry.auto_candidates(r, taken)] if c]
+                 for c in [[n for n in registry.auto_candidates(r, taken, reserved)
+                            if n not in self._dead_articles.get(str(r["law_id"]), set())]] if c]
         if not left and not autos:
             raise Rejected("exhausted", "この小単元の資料をすべて使いました（問題検証モードの「資料の一覧」で資料を足すと作れます）")
         ctx.rng.shuffle(left)
@@ -414,12 +420,16 @@ class CivicsSubject(Subject):
             plan = [("src", x) for x in left] + auto_items  # 一覧を使い切ってから自動選び
         log: list[dict[str, Any]] = []
         spent = 0  # 範囲を使い切った自動選びの数
-        for kind, item in plan[:MAX_FETCH_TRIES]:
+        # 一覧を使い切ったら、自動選びの範囲をすべて試す（範囲が 4 つより多い小単元でも、使い切りを判定できるように）
+        limit = MAX_FETCH_TRIES if left else max(MAX_FETCH_TRIES, len(plan))
+        for kind, item in plan[:limit]:
             try:
                 if kind == "auto":
                     rule, cands = item
+                    with self._memo_lock:
+                        dead = self._dead_articles.setdefault(str(rule["law_id"]), set())
                     src, fetched = fetch_auto(self.fetcher, str(rule["law_id"]), str(rule.get("title") or ""),
-                                              cands, int(rule.get("per") or 2))
+                                              cands, int(rule.get("per") or 2), dead=dead)
                     fetched.info["auto"] = True
                 else:
                     src, fetched = item, fetch(self.fetcher, item)
@@ -437,7 +447,7 @@ class CivicsSubject(Subject):
                                    + ("。検証のテストのため、正解の印を誤答に移します" if ctx.is_test else ""),
                         "detail": fetched.source_url})
             return fetched, src, log
-        if not left and spent == len(autos) and len(plan) <= MAX_FETCH_TRIES:
+        if not left and spent == len(autos):
             raise Rejected("exhausted", "この小単元の資料をすべて使いました（条文の自動選びの範囲も、残りは「削除」の条・"
                                         "ない条だけ。問題検証モードの「資料の一覧」で資料を足すと作れます）", log)
         raise Rejected("cv_source", "資料を取れなかった：" + "／".join(e["summary"] for e in log), log,

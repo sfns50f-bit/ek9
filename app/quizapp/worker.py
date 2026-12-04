@@ -108,6 +108,9 @@ class Worker:
         # 依頼ごとに、使い切り（exhausted）を返した小単元。その依頼ではもう作りに行かない（2026-11-22：資料を使い切った
         # 小単元で、作り直しの上限まで「使い切り」の行を足し続けていた）。再起動で消えても、1 回ずつ確かめ直すだけ
         self.exhausted: dict[int, set[str]] = {}
+        # 使い切りの印を付けたときの科目の運用のデータの版（subject_data の updated_at）。資料の一覧を取り込み直したら
+        # 印を消して、その依頼でも作りに行く（フェーズ3の締めのレビュー 軽微-6）
+        self.exhausted_version: dict[int, str] = {}
         self._source_check_written = False  # この起動で鮮度の調査の結果を一度は書いたか
         self._last_status: tuple[str, int | None] | None = None
         self._last_status_at = -1e9
@@ -174,12 +177,16 @@ class Worker:
             return
         self.last_source_check = now
         cutoff = (utcnow() - timedelta(days=days)).isoformat()
+        retry_cutoff = (utcnow() - timedelta(days=1)).isoformat()  # 「調べられない」は 1 日おいてから調べ直す
         with self.sessions() as s:
             rows = list(s.execute(select(Passage).where(Passage.source_info_json != "{}")
                                   .order_by(Passage.id)).scalars())
-        due = [r for r in rows if get_subject(r.subject) is not None
-               and str(r.source_info.get("checked_at") or r.source_info.get("fetched_at") or "") < cutoff]
-        due.sort(key=lambda r: str(r.source_info.get("checked_at") or ""))
+        # 落ちた本文（使わない）は調べない。「調べられない」だった本文は、試した時刻（tried_at）で後ろに回す
+        # （同じ本文が毎回先頭に来て、ほかの本文を調べられなくなるのを防ぐ。フェーズ3の締めのレビュー 軽微-10）
+        due = [r for r in rows if get_subject(r.subject) is not None and r.status != "rejected"
+               and str(r.source_info.get("checked_at") or r.source_info.get("fetched_at") or "") < cutoff
+               and str(r.source_info.get("tried_at") or "") < retry_cutoff]
+        due.sort(key=lambda r: max(str(r.source_info.get("checked_at") or ""), str(r.source_info.get("tried_at") or "")))
         result = {"at": utcnow().isoformat(), "checked": 0, "changed": 0, "missing": 0, "errors": [], "due": len(due)}
         for row in due[:limit]:
             sub = get_subject(row.subject)
@@ -197,6 +204,7 @@ class Worker:
                 info = p.source_info
                 if res.get("check") == "unknown":  # 断られた・読めない：前の結果を残し、次の回にまた調べる
                     info["last_error"] = str(res.get("detail", ""))[:300]
+                    info["tried_at"] = utcnow().isoformat()
                     result["errors"].append(f"#{row.id}: {res.get('detail', '')}"[:200])
                 else:
                     was = info.get("check")
@@ -747,6 +755,10 @@ class Worker:
                          is_test=job.is_test, existing_keys=self.existing_keys, models=plan.models,
                          review=plan.review and not job.is_test, passages=self.passages_for,
                          update_passage=self.update_passage, options=job.options, data=self._subject_data(job.subject))
+        version = str(ctx.data.get("updated_at", ""))
+        if self.exhausted_version.get(job.id, version) != version:
+            self.exhausted.pop(job.id, None)
+        self.exhausted_version[job.id] = version
         order = list(templates)
         self.rng.shuffle(order)
         produced = 0

@@ -84,9 +84,23 @@ def used_articles(topics: set[str]) -> dict[str, set[str]]:
     return out
 
 
-def auto_candidates(rule: dict[str, Any], used: dict[str, set[str]]) -> list[str]:
-    """範囲のうち、まだ使っていない条の番号（前から順）。"""
-    skip = {str(x) for x in rule.get("skip") or ()} | used.get(str(rule.get("law_id")), set())
+def reserved_articles(data: dict[str, Any] | None) -> dict[str, set[str]]:
+    """どの小単元かの一覧に資料として書いてある条（法令ごと）。自動選びはこの条を取らない（一覧の資料と同じ条で
+    設問を作らない。小単元をまたいでも。締めのレビュー 軽微-4：憲法 10〜40 条の自動選びが、社会保障の 25 条・
+    雇用と労働の 27・28 条などと重なっていた）。"""
+    out: dict[str, set[str]] = {}
+    for t in SPECS:
+        for s in listed(t, data):
+            if s.kind == "law":
+                out.setdefault(s.key, set()).update(s.parts)
+    return out
+
+
+def auto_candidates(rule: dict[str, Any], used: dict[str, set[str]],
+                    reserved: dict[str, set[str]] | None = None) -> list[str]:
+    """範囲のうち、まだ使っていない条の番号（前から順）。reserved（一覧に書いてある条）も外す。"""
+    key = str(rule.get("law_id"))
+    skip = {str(x) for x in rule.get("skip") or ()} | used.get(key, set()) | (reserved or {}).get(key, set())
     return [str(n) for n in range(int(rule["from"]), int(rule["to"]) + 1) if str(n) not in skip]
 
 
@@ -111,9 +125,10 @@ def remaining(template: str, used_topics: set[str], data: dict[str, Any] | None)
     """あと作れる問題の目安：一覧のまだ使っていない資料 × 2 ＋ 条文の自動選びの残りの条 ÷ 1 資料の条の数 × 2。"""
     left = [s for s in listed(template, data) if s.id not in used_topics]
     used = used_articles(used_topics)
+    reserved = reserved_articles(data)
     auto = 0
     for rule in auto_laws(template, data):
-        n = len(auto_candidates(rule, used))
+        n = len(auto_candidates(rule, used, reserved))
         auto += n // max(1, int(rule.get("per") or 2))
     return (len(left) + auto) * 2
 
@@ -136,7 +151,8 @@ def report(data: dict[str, Any], passages: list[dict[str, Any]], problems: list[
     templates = []
     for t, spec in SPECS.items():
         mine = [p for p in passages if p.get("template") == t]
-        topics_used = {p.get("topic") for p in mine if p.get("status") != "rejected" and p.get("topic")}
+        topics_used = {p.get("topic") for p in mine if p.get("status") != "rejected" and p.get("topic")
+                       and (p.get("source_info") or {}).get("check") != "changed"}  # 作成と同じ数え方（軽微-7）
         rows = []
         listed_ids = set()
         for s in listed(t, data):
@@ -151,7 +167,8 @@ def report(data: dict[str, Any], passages: list[dict[str, Any]], problems: list[
         ready = sum(r["problems"].get("ready", 0) for r in rows)
         templates.append({"template": t, "label": spec.label, "level": spec.level,
                           "remaining": remaining(t, topics_used, data), "ready": ready,
-                          "auto": [{**r, "unused": len(auto_candidates(r, used_articles(topics_used)))}
+                          "auto": [{**r, "unused": len(auto_candidates(r, used_articles(topics_used),
+                                                                       reserved_articles(data)))}
                                    for r in auto_laws(t, data)],
                           "sources": rows})
     return {"subject": "civics", "version": VERSION,
@@ -268,72 +285,101 @@ def markdown(rep: dict[str, Any]) -> str:
 
 # --- 取り込み ------------------------------------------------------------------------
 
+def _strs(value: Any, where: str, errors: list[str]) -> list[str]:
+    """文字列のリスト（それ以外の形は誤りにする。「"24"」を 1 字ずつに分けない。第 3 フェーズの締めのレビュー 中-1）。"""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        errors.append(f"{where} は文字列のリスト（[\"…\", …]）です")
+        return []
+    return value
+
+
 def apply(data: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, Any], list[int], list[str]]:
-    """取り込み用の JSON を確かめて、新しいデータ・削除する問題の番号・説明の行を返す。形が違えば ValueError。"""
+    """取り込み用の JSON を確かめて、新しいデータ・削除する問題の番号・説明の行を返す。形が違えば ValueError。
+
+    形は厳しく確かめる（リストのはずの所に文字列・数があれば誤り）。`auto` がない JSON は、今の範囲を引き継ぐ
+    （黙って catalog の既定に戻さない）。"""
     if not isinstance(payload, dict):
         raise ValueError("JSON の一番外側が {…} ではありません")
     if "data" in payload and isinstance(payload["data"], dict) and "add" not in payload:
         payload = {**payload["data"], "delete_problems": payload.get("delete_problems", [])}  # 書き出しをそのまま戻した
     errors: list[str] = []
     add: list[dict[str, Any]] = []
-    for i, d in enumerate(payload.get("add") or []):
+    adds = payload.get("add") or []
+    if not isinstance(adds, list):
+        errors.append("add はリストです")
+        adds = []
+    for i, d in enumerate(adds):
         where = f"add[{i}]"
         if not isinstance(d, dict) or d.get("template") not in SPECS:
             errors.append(f"{where}：template が小単元の ID ではありません（{d.get('template') if isinstance(d, dict) else d}）")
             continue
         if d.get("kind") == "law":
-            parts = [str(p) for p in d.get("parts") or []]
-            if not LAW_ID_RE.match(str(d.get("key", ""))) or not parts or not all(PART_RE.match(p) for p in parts):
+            parts = _strs(d.get("parts"), f"{where}.parts", errors)
+            key = d.get("key")
+            if not isinstance(key, str) or not LAW_ID_RE.match(key) or not parts or not all(PART_RE.match(p) for p in parts):
                 errors.append(f"{where}：法令 ID（key）か条の番号（parts）が正しくありません")
                 continue
-            add.append({"template": d["template"], "kind": "law", "key": str(d["key"]), "parts": parts,
+            add.append({"template": d["template"], "kind": "law", "key": key, "parts": parts,
                         "title": str(d.get("title") or "")[:120], "label": str(d.get("label") or "")[:120]})
         elif d.get("kind") == "wiki":
-            key = str(d.get("key") or "").strip()
-            if not key or len(key) > 120:
+            key = d.get("key")
+            if not isinstance(key, str) or not key.strip() or len(key) > 120:
                 errors.append(f"{where}：記事名（key）がありません")
                 continue
-            add.append({"template": d["template"], "kind": "wiki", "key": key,
+            add.append({"template": d["template"], "kind": "wiki", "key": key.strip(),
                         "section": str(d.get("section") or "")[:120],
-                        "drop": [str(x)[:120] for x in d.get("drop") or [] if str(x).strip()],
+                        "drop": [x[:120] for x in _strs(d.get("drop"), f"{where}.drop", errors) if x.strip()],
                         "label": str(d.get("label") or "")[:120]})
         else:
             errors.append(f"{where}：kind は law か wiki です")
-    remove = [str(x) for x in payload.get("remove") or [] if str(x).startswith(("law:", "wiki:"))]
+    remove = _strs(payload.get("remove"), "remove", errors)
+    bad = [x for x in remove if not x.startswith(("law:", "wiki:"))]
+    if bad:
+        errors.append(f"remove の題材は law: か wiki: で始まります（{bad[0][:40]}）")
     auto: list[dict[str, Any]] | None = None
     if "auto" in payload:
         auto = []
-        for i, r in enumerate(payload.get("auto") or []):
+        rows = payload.get("auto")
+        if not isinstance(rows, list):
+            errors.append("auto はリストです")
+            rows = []
+        for i, r in enumerate(rows):
             where = f"auto[{i}]"
-            try:
-                start, end, per = int(r["from"]), int(r["to"]), int(r.get("per") or 2)
-            except (KeyError, TypeError, ValueError):
-                errors.append(f"{where}：from・to・per は数です")
+            if not isinstance(r, dict):
+                errors.append(f"{where} は {{…}} です")
                 continue
-            if r.get("template") not in SPECS or not LAW_ID_RE.match(str(r.get("law_id", ""))):
+            vals = [r.get("from"), r.get("to"), r.get("per", 2)]
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+                errors.append(f"{where}：from・to・per は整数です")
+                continue
+            start, end, per = vals
+            if r.get("template") not in SPECS or not isinstance(r.get("law_id"), str) or not LAW_ID_RE.match(r["law_id"]):
                 errors.append(f"{where}：template か law_id が正しくありません")
                 continue
             if not (1 <= start <= end <= 2000 and end - start <= 300 and 1 <= per <= MAX_PER):
                 errors.append(f"{where}：範囲は 1〜2000 の中で 300 条まで、per は 1〜{MAX_PER}")
                 continue
-            auto.append({"template": r["template"], "law_id": str(r["law_id"]), "title": str(r.get("title") or "")[:120],
-                         "from": start, "to": end, "per": per, "skip": [str(x) for x in r.get("skip") or []]})
+            auto.append({"template": r["template"], "law_id": r["law_id"], "title": str(r.get("title") or "")[:120],
+                         "from": start, "to": end, "per": per, "skip": _strs(r.get("skip"), f"{where}.skip", errors)})
     delete: list[int] = []
-    for x in payload.get("delete_problems") or []:
-        try:
-            delete.append(int(x))
-        except (TypeError, ValueError):
-            errors.append(f"delete_problems：番号でないもの（{x}）")
+    dels = payload.get("delete_problems") or []
+    if not isinstance(dels, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in dels):
+        errors.append("delete_problems は問題の番号（整数）のリストです")
+    else:
+        delete = list(dels)
     if errors:
         raise ValueError("／".join(errors[:10]))
+    old = current(data)
     new = {"version": VERSION, "updated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
            "note": str(payload.get("note") or "")[:500], "add": add, "remove": sorted(set(remove))}
     if auto is not None:
         new["auto"] = auto
-    old = current(data)
+    elif isinstance((data or {}).get("auto"), list):
+        new["auto"] = data["auto"]  # auto のない JSON は、前に取り込んだ範囲を引き継ぐ
     notes = [f"資料の追加 {len(add)} 件（前は {len(old['add'])} 件）", f"外す資料 {len(new['remove'])} 件（前は {len(old['remove'])} 件）",
-             f"条文の自動選びの範囲 {len(auto if auto is not None else old['auto'])} 件"]
+             f"条文の自動選びの範囲 {len(current(new)['auto'])} 件" + ("" if auto is not None else "（JSON に auto がないので今のまま）")]
     if delete:
         notes.append(f"削除する問題 {len(delete)} 問")
     return new, delete, notes
-
